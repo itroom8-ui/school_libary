@@ -1,0 +1,10 @@
+.env
+.venv/
+.venv-run/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+school_library.db
+school_library.db-shm
+school_library.db-wal
+backups/
