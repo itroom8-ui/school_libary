@@ -1,18 +1,23 @@
 from datetime import date, datetime, timedelta
+from pathlib import PurePosixPath
+from re import fullmatch
+from zipfile import BadZipFile, ZipFile
 
 from sqlalchemy import and_, delete, func, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from bot.constants import MAX_BORROW_DAYS
+from bot.constants import BOOK_CATEGORIES, MAX_BORROW_DAYS
 from bot.database.models import (
     AdminAuditLog,
     Book,
+    BookPhoto,
     BookRequest,
     BookReservation,
     BookReview,
     BookSuggestion,
     BookWaitlist,
     Borrowing,
+    BotSetting,
     ReadingCollection,
     ReadingCollectionBook,
     RenewalRequest,
@@ -789,6 +794,65 @@ async def add_book(
     return book.id
 
 
+async def set_book_import_group(session: AsyncSession, group_id: int) -> None:
+    setting = await session.get(BotSetting, "book_import_group_id")
+    if setting is None:
+        session.add(BotSetting(key="book_import_group_id", value=str(group_id)))
+    else:
+        setting.value = str(group_id)
+    await session.commit()
+
+
+async def get_book_import_group(session: AsyncSession) -> int | None:
+    setting = await session.get(BotSetting, "book_import_group_id")
+    if setting is None:
+        return None
+    try:
+        return int(setting.value)
+    except ValueError:
+        return None
+
+
+async def create_book_from_group(
+    session: AsyncSession,
+    *,
+    title: str,
+    photos: list[bytes],
+) -> int:
+    title = title.strip()
+    if not title or len(title) > 200:
+        raise LibraryError("Назва книги має бути від 1 до 200 символів.")
+    if not 1 <= len(photos) <= 10 or any(not photo for photo in photos):
+        raise LibraryError("Для книги потрібно надіслати від 1 до 10 фото.")
+    if any(len(photo) > 10 * 1024 * 1024 for photo in photos):
+        raise LibraryError("Розмір одного фото не може перевищувати 10 МБ.")
+
+    book = Book(
+        title=title,
+        author="Невідомий автор",
+        description="",
+        category="Інше",
+        photo_data=photos[0],
+        photo_extension=".jpg",
+        total_copies=1,
+        available_copies=1,
+    )
+    session.add(book)
+    await session.flush()
+    session.add_all(
+        BookPhoto(
+            book_id=book.id,
+            position=position,
+            photo_data=photo,
+            photo_extension=".jpg",
+        )
+        for position, photo in enumerate(photos)
+    )
+    await session.commit()
+    await session.refresh(book)
+    return book.id
+
+
 async def update_book_field(session: AsyncSession, book_id: int, field: str, value) -> None:
     async with session.begin():
         book = await session.scalar(select(Book).where(Book.id == book_id))
@@ -809,6 +873,10 @@ async def update_book_field(session: AsyncSession, book_id: int, field: str, val
             book.available_copies = value - active_count
         elif field in {"title", "author", "description", "photo_file_id", "category"}:
             setattr(book, field, value)
+            if field == "photo_file_id":
+                book.photo_data = None
+                book.photo_extension = None
+                await session.execute(delete(BookPhoto).where(BookPhoto.book_id == book_id))
         else:
             raise LibraryError("Невідоме поле книги.")
 
@@ -1035,3 +1103,279 @@ async def build_excel_report(session: AsyncSession, *, today: date | None = None
     output = BytesIO()
     workbook.save(output)
     return output.getvalue()
+
+
+async def build_book_catalog_excel(session: AsyncSession) -> bytes:
+    from io import BytesIO
+
+    from openpyxl import Workbook
+    from openpyxl.styles import Font, PatternFill
+
+    workbook = Workbook()
+    sheet = workbook.active
+    sheet.title = "Книги"
+    headers = ("ID", "Назва", "Автор", "Категорія", "Опис", "Усього примірників")
+    sheet.append(headers)
+    for cell in sheet[1]:
+        cell.font = Font(bold=True, color="FFFFFF")
+        cell.fill = PatternFill("solid", fgColor="315B52")
+    for book in (await session.scalars(select(Book).order_by(Book.title))).all():
+        sheet.append((
+            book.id,
+            book.title,
+            book.author,
+            book.category,
+            book.description,
+            book.total_copies,
+        ))
+        for cell in sheet[sheet.max_row][1:5]:
+            cell.data_type = "s"
+    sheet.freeze_panes = "A2"
+    sheet.auto_filter.ref = sheet.dimensions
+    for column, width in {"A": 10, "B": 36, "C": 26, "D": 28, "E": 60, "F": 24}.items():
+        sheet.column_dimensions[column].width = width
+
+    instructions = workbook.create_sheet("Як користуватися")
+    for line in (
+        "Редагуйте дані на аркуші «Книги» та завантажте файл у боті.",
+        "Щоб додати книгу, заповніть новий рядок і залиште ID порожнім.",
+        "Щоб змінити книгу, не змінюйте її ID.",
+        f"Категорія має бути зі списку: {', '.join(BOOK_CATEGORIES)}.",
+        "У полі «Усього примірників» вказуйте загальну кількість, не лише вільні книги.",
+        "Видалення рядка не видаляє книгу з каталогу.",
+        "Для фото завантажте окремий ZIP: папки називайте ID або точною назвою книги.",
+    ):
+        instructions.append((line,))
+    output = BytesIO()
+    workbook.save(output)
+    workbook.close()
+    return output.getvalue()
+
+
+async def import_book_catalog_excel(session: AsyncSession, content: bytes) -> dict[str, int]:
+    from io import BytesIO
+
+    from openpyxl import load_workbook
+
+    expected_headers = ("ID", "Назва", "Автор", "Категорія", "Опис", "Усього примірників")
+    try:
+        workbook = load_workbook(BytesIO(content), read_only=True, data_only=True)
+    except Exception as error:
+        raise LibraryError("Не вдалося прочитати файл. Надішліть Excel-файл .xlsx.") from error
+
+    try:
+        if "Книги" not in workbook.sheetnames:
+            raise LibraryError("У файлі немає аркуша «Книги». Завантажте шаблон каталогу.")
+        rows = workbook["Книги"].iter_rows(values_only=True)
+        headers = next(rows, None)
+        if headers is None or tuple(headers[:len(expected_headers)]) != expected_headers:
+            raise LibraryError("Заголовки таблиці не відповідають шаблону каталогу.")
+
+        parsed_rows = []
+        seen_ids = set()
+        for row_number, row in enumerate(rows, start=2):
+            if row_number > 10001:
+                raise LibraryError("У файлі може бути не більше 10000 книг за один імпорт.")
+            values = list(row[:len(expected_headers)])
+            if not any(value is not None and str(value).strip() for value in values):
+                continue
+            values += [None] * (len(expected_headers) - len(values))
+            raw_id, raw_title, raw_author, raw_category, raw_description, raw_copies = values
+            book_id = None
+            if raw_id is not None and str(raw_id).strip():
+                try:
+                    book_id = int(raw_id)
+                    if isinstance(raw_id, bool) or float(raw_id) != book_id:
+                        raise ValueError
+                except (TypeError, ValueError) as error:
+                    raise LibraryError(f"Рядок {row_number}: ID має бути цілим числом.") from error
+                if book_id <= 0 or book_id in seen_ids:
+                    raise LibraryError(f"Рядок {row_number}: ID має бути додатним і не повторюватися.")
+                seen_ids.add(book_id)
+
+            title = str(raw_title or "").strip()
+            author = str(raw_author or "").strip()
+            category = str(raw_category or "").strip()
+            description = str(raw_description or "").strip()
+            if not title or len(title) > 200:
+                raise LibraryError(f"Рядок {row_number}: назва обов'язкова і має бути до 200 символів.")
+            if not author or len(author) > 160:
+                raise LibraryError(f"Рядок {row_number}: автор обов'язковий і має бути до 160 символів.")
+            if category not in BOOK_CATEGORIES:
+                raise LibraryError(
+                    f"Рядок {row_number}: оберіть категорію зі списку: {', '.join(BOOK_CATEGORIES)}."
+                )
+            if len(description) > 3500:
+                raise LibraryError(f"Рядок {row_number}: опис має бути до 3500 символів.")
+            try:
+                copies = int(raw_copies)
+                if isinstance(raw_copies, bool) or float(raw_copies) != copies:
+                    raise ValueError
+            except (TypeError, ValueError):
+                raise LibraryError(f"Рядок {row_number}: кількість має бути цілим числом від 0 до 10000.")
+            minimum = 1 if book_id is None else 0
+            if not minimum <= copies <= 10000:
+                raise LibraryError(f"Рядок {row_number}: кількість має бути від {minimum} до 10000.")
+            parsed_rows.append({
+                "row_number": row_number,
+                "id": book_id,
+                "title": title,
+                "author": author,
+                "category": category,
+                "description": description,
+                "copies": copies,
+            })
+    finally:
+        workbook.close()
+
+    if not parsed_rows:
+        raise LibraryError("У файлі немає книг для імпорту.")
+
+    new_count = 0
+    updated_count = 0
+    async with session.begin():
+        ids = [row["id"] for row in parsed_rows if row["id"] is not None]
+        books = list((await session.scalars(select(Book).where(Book.id.in_(ids)))).all()) if ids else []
+        books_by_id = {book.id: book for book in books}
+        for row in parsed_rows:
+            if row["id"] is not None and row["id"] not in books_by_id:
+                raise LibraryError(f"Рядок {row['row_number']}: книгу з ID {row['id']} не знайдено.")
+
+        active_counts = {}
+        if ids:
+            active_counts = dict((await session.execute(
+                select(Borrowing.book_id, func.count(Borrowing.id))
+                .where(Borrowing.book_id.in_(ids), Borrowing.status == "active")
+                .group_by(Borrowing.book_id)
+            )).all())
+        for row in parsed_rows:
+            if row["id"] is None:
+                session.add(Book(
+                    title=row["title"],
+                    author=row["author"],
+                    category=row["category"],
+                    description=row["description"],
+                    total_copies=row["copies"],
+                    available_copies=row["copies"],
+                ))
+                new_count += 1
+                continue
+            active_count = active_counts.get(row["id"], 0)
+            if row["copies"] < active_count:
+                raise LibraryError(
+                    f"Рядок {row['row_number']}: не можна вказати {row['copies']} примірників, "
+                    f"бо зараз видано {active_count}."
+                )
+            book = books_by_id[row["id"]]
+            book.title = row["title"]
+            book.author = row["author"]
+            book.category = row["category"]
+            book.description = row["description"]
+            book.total_copies = row["copies"]
+            book.available_copies = row["copies"] - active_count
+            updated_count += 1
+
+    return {"added": new_count, "updated": updated_count}
+
+
+async def import_book_photos_zip(session: AsyncSession, content: bytes) -> dict[str, int]:
+    from io import BytesIO
+
+    max_image_size = 5 * 1024 * 1024
+    max_archive_size = 100 * 1024 * 1024
+    supported_extensions = {".jpg", ".jpeg", ".png", ".webp"}
+
+    try:
+        archive = ZipFile(BytesIO(content))
+    except (BadZipFile, OSError) as error:
+        raise LibraryError("Не вдалося прочитати ZIP-архів із фото.") from error
+
+    try:
+        image_files = [
+            info for info in archive.infolist()
+            if not info.is_dir()
+            and PurePosixPath(info.filename.replace("\\", "/")).suffix.lower() in supported_extensions
+        ]
+        if not image_files:
+            raise LibraryError("У ZIP-архіві не знайдено фото JPG, PNG або WEBP.")
+        if len(image_files) > 1000:
+            raise LibraryError("В одному ZIP-архіві може бути не більше 1000 фото.")
+        if sum(info.file_size for info in image_files) > max_archive_size:
+            raise LibraryError("Розпакований розмір фото в архіві перевищує 100 МБ.")
+
+        files_by_folder: dict[str, list[tuple[str, str, bytes]]] = {}
+        for info in image_files:
+            if info.file_size > max_image_size:
+                raise LibraryError(f"Фото «{PurePosixPath(info.filename).name}» більше за 5 МБ.")
+            try:
+                image = archive.read(info)
+            except BadZipFile as error:
+                raise LibraryError("ZIP-архів пошкоджений.") from error
+            extension = PurePosixPath(info.filename.replace("\\", "/")).suffix.lower()
+            if extension in {".jpg", ".jpeg"} and image.startswith(b"\xff\xd8\xff"):
+                normalized_extension = ".jpg"
+            elif extension == ".png" and image.startswith(b"\x89PNG\r\n\x1a\n"):
+                normalized_extension = ".png"
+            elif extension == ".webp" and image.startswith(b"RIFF") and image[8:12] == b"WEBP":
+                normalized_extension = ".webp"
+            else:
+                raise LibraryError(f"Файл «{PurePosixPath(info.filename).name}» не схожий на фото {extension}.")
+
+            path = PurePosixPath(info.filename.replace("\\", "/"))
+            folder = path.parent.name if path.parent.name not in {"", "."} else path.stem
+            files_by_folder.setdefault(folder, []).append((path.stem.casefold(), normalized_extension, image))
+    finally:
+        archive.close()
+
+    async with session.begin():
+        book_rows = list((await session.execute(select(Book.id, Book.title))).all())
+        books_by_id = {book_id: title for book_id, title in book_rows}
+        books_by_title: dict[str, list[int]] = {}
+        for book_id, title in book_rows:
+            books_by_title.setdefault(title.strip().casefold(), []).append(book_id)
+
+        matched: dict[int, tuple[bytes, str]] = {}
+        skipped = 0
+        for folder, images in files_by_folder.items():
+            folder_id_match = fullmatch(r"(\d+)(?:\s*[-–—_].*)?", folder.strip())
+            if folder_id_match:
+                book_id = int(folder_id_match.group(1))
+                if book_id not in books_by_id:
+                    skipped += 1
+                    continue
+            else:
+                matching_ids = books_by_title.get(folder.strip().casefold(), [])
+                if not matching_ids:
+                    skipped += 1
+                    continue
+                if len(matching_ids) > 1:
+                    raise LibraryError(f"Папка «{folder}» відповідає кільком книгам. Назвіть її за ID книги.")
+                book_id = matching_ids[0]
+
+            if book_id in matched:
+                raise LibraryError(f"Для книги ID {book_id} знайдено кілька папок із фото.")
+            cover_images = [item for item in images if item[0] in {"cover", "обкладинка", "front"}]
+            if len(images) > 1 and len(cover_images) != 1:
+                raise LibraryError(
+                    f"У папці «{folder}» кілька фото: залиште одне або назвіть обкладинку cover.jpg."
+                )
+            _, extension, image = images[0] if len(images) == 1 else cover_images[0]
+            matched[book_id] = (image, extension)
+
+        if not matched:
+            raise LibraryError("Не знайшов папок, що відповідають ID або точним назвам книг.")
+
+        for book_id, (image, extension) in matched.items():
+            book = await session.get(Book, book_id)
+            book.photo_data = image
+            book.photo_extension = extension
+            book.photo_file_id = None
+            await session.execute(delete(BookPhoto).where(BookPhoto.book_id == book_id))
+            session.add(BookPhoto(
+                book_id=book_id,
+                position=0,
+                photo_data=image,
+                photo_extension=extension,
+            ))
+
+    return {"updated": len(matched), "skipped": skipped}

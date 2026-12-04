@@ -2,13 +2,13 @@ from html import escape
 
 from aiogram import F, Router
 from aiogram.fsm.context import FSMContext
-from aiogram.types import CallbackQuery, Message
+from aiogram.types import BufferedInputFile, CallbackQuery, InputMediaPhoto, Message
 from sqlalchemy import select
 
 from bot.config import Settings
 from bot.constants import BOOK_CATEGORIES
 from bot.database.database import session_factory
-from bot.database.models import Book, BookWaitlist, ReadingCollection, User
+from bot.database.models import Book, BookPhoto, BookWaitlist, ReadingCollection, User
 from bot.keyboards.user import (
     BookCallback,
     CatalogCallback,
@@ -136,6 +136,11 @@ async def send_book(target, book_id: int, telegram_id: int) -> None:
         available = book.available_copies
         total = book.total_copies
         photo_file_id = book.photo_file_id
+        photo_data = book.photo_data
+        photo_extension = book.photo_extension or ".jpg"
+        photos = list((await session.scalars(
+            select(BookPhoto).where(BookPhoto.book_id == book_id).order_by(BookPhoto.position)
+        )).all())
         waitlist_entry = await session.scalar(
             select(BookWaitlist.id)
             .join(User, User.id == BookWaitlist.user_id)
@@ -162,7 +167,25 @@ async def send_book(target, book_id: int, telegram_id: int) -> None:
             if review.comment:
                 text += f": {escape(review.comment)}"
     keyboard = book_detail_keyboard(book_id, available > 0, waitlist_entry is not None)
-    if photo_file_id:
+    if photos:
+        if len(photos) == 1:
+            await target.answer_photo(
+                BufferedInputFile(photos[0].photo_data, filename=f"book-{book_id}-1{photos[0].photo_extension}")
+            )
+        else:
+            await target.answer_media_group(
+                media=[
+                    InputMediaPhoto(
+                        media=BufferedInputFile(photo.photo_data, filename=f"book-{book_id}-{index}{photo.photo_extension}"),
+                    )
+                    for index, photo in enumerate(photos, start=1)
+                ]
+            )
+    elif photo_data:
+        await target.answer_photo(
+            BufferedInputFile(photo_data, filename=f"book-{book_id}{photo_extension}")
+        )
+    elif photo_file_id:
         await target.answer_photo(photo_file_id)
     if available == 0:
         text += "\n\n❌ Наразі всі примірники видані."

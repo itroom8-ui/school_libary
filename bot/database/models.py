@@ -1,7 +1,7 @@
 from datetime import UTC, date, datetime
 from typing import Optional
 
-from sqlalchemy import Boolean, Date, DateTime, ForeignKey, Integer, String, Text, UniqueConstraint
+from sqlalchemy import Boolean, Date, DateTime, ForeignKey, Integer, LargeBinary, String, Text, UniqueConstraint
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, relationship
 
 
@@ -37,6 +37,8 @@ class Book(Base):
     description: Mapped[str] = mapped_column(Text, default="")
     category: Mapped[str] = mapped_column(String(80), default="Інше", server_default="Інше")
     photo_file_id: Mapped[Optional[str]] = mapped_column(String(255), nullable=True)
+    photo_data: Mapped[Optional[bytes]] = mapped_column(LargeBinary, nullable=True)
+    photo_extension: Mapped[Optional[str]] = mapped_column(String(8), nullable=True)
     total_copies: Mapped[int] = mapped_column(Integer)
     available_copies: Mapped[int] = mapped_column(Integer)
     is_active: Mapped[bool] = mapped_column(Boolean, default=True, index=True)
@@ -45,6 +47,30 @@ class Book(Base):
     requests: Mapped[list["BookRequest"]] = relationship(back_populates="book")
     borrowings: Mapped[list["Borrowing"]] = relationship(back_populates="book")
     reviews: Mapped[list["BookReview"]] = relationship(back_populates="book")
+    photos: Mapped[list["BookPhoto"]] = relationship(
+        back_populates="book",
+        cascade="all, delete-orphan",
+        order_by="BookPhoto.position",
+    )
+
+
+class BookPhoto(Base):
+    __tablename__ = "book_photos"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    book_id: Mapped[int] = mapped_column(ForeignKey("books.id", ondelete="CASCADE"), index=True)
+    position: Mapped[int] = mapped_column(Integer, default=0)
+    photo_data: Mapped[bytes] = mapped_column(LargeBinary)
+    photo_extension: Mapped[str] = mapped_column(String(8), default=".jpg")
+
+    book: Mapped[Book] = relationship(back_populates="photos")
+
+
+class BotSetting(Base):
+    __tablename__ = "bot_settings"
+
+    key: Mapped[str] = mapped_column(String(100), primary_key=True)
+    value: Mapped[str] = mapped_column(String(255))
 
 
 class BookRequest(Base):

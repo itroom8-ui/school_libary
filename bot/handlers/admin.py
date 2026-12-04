@@ -1,5 +1,6 @@
 from html import escape
 from datetime import datetime
+from io import BytesIO
 from zoneinfo import ZoneInfo
 
 from aiogram import F, Router
@@ -57,7 +58,10 @@ from bot.services.library import (
     decide_book_reservation,
     decide_book_suggestion,
     decide_renewal_request,
+    build_book_catalog_excel,
     build_excel_report,
+    import_book_catalog_excel,
+    import_book_photos_zip,
     library_statistics,
     reject_request,
     record_admin_action,
@@ -780,6 +784,94 @@ async def export_excel_report(message: Message, settings: Settings) -> None:
         caption="📊 Звіт бібліотеки: книги, видачі та заявки.",
     )
     await log_admin_action(message.from_user.id, "report_export", "report", details=filename)
+
+
+@router.message(F.text == "📤 Excel-каталог")
+async def export_book_catalog(message: Message) -> None:
+    async with session_factory() as session:
+        content = await build_book_catalog_excel(session)
+    filename = f"book_catalog_{datetime.now().strftime('%Y%m%d_%H%M%S')}.xlsx"
+    await message.answer_document(
+        BufferedInputFile(content, filename=filename),
+        caption=(
+            "📚 Каталог книг. Редагуйте рядки на аркуші «Книги», "
+            "нові книги додавайте з порожнім ID, потім надішліть файл через «Імпорт книг»."
+        ),
+    )
+    await log_admin_action(message.from_user.id, "book_catalog_export", "book_catalog", details=filename)
+
+
+@router.message(F.text == "📥 Імпорт книг")
+async def prompt_book_catalog_import(message: Message) -> None:
+    await message.answer(
+        "Надішліть Excel-файл .xlsx із аркушем «Книги». "
+        "Книги з ID оновляться, рядки з порожнім ID додадуть нові книги."
+    )
+
+
+@router.message(F.text == "📸 Імпорт фото")
+async def prompt_book_photos_import(message: Message) -> None:
+    await message.answer(
+        "Надішліть ZIP-архів із фото. Папка кожної книги має називатися її ID "
+        "або точною назвою з каталогу; всередині покладіть одне фото. "
+        "Якщо фото кілька, обкладинку назвіть cover.jpg. Підтримуються JPG, PNG і WEBP."
+    )
+
+
+@router.message(F.document)
+async def import_book_catalog_document(message: Message) -> None:
+    document = message.document
+    if not document:
+        return
+    filename = (document.file_name or "").lower()
+    if filename.endswith(".zip"):
+        if document.file_size and document.file_size > 20 * 1024 * 1024:
+            await message.answer("ZIP-архів завеликий. Максимальний розмір — 20 МБ.")
+            return
+        content = BytesIO()
+        await message.bot.download(document, destination=content)
+        try:
+            async with session_factory() as session:
+                result = await import_book_photos_zip(session, content.getvalue())
+        except LibraryError as error:
+            await message.answer(f"❌ {escape(str(error))}")
+            return
+        await message.answer(
+            f"✅ Фото оновлено для книг: {result['updated']}. "
+            f"Пропущено папок без відповідної книги: {result['skipped']}."
+        )
+        await log_admin_action(
+            message.from_user.id,
+            "book_photos_import",
+            "book_catalog",
+            details=f"updated={result['updated']}, skipped={result['skipped']}",
+        )
+        return
+    if not filename.endswith(".xlsx"):
+        await message.answer("Надішліть Excel-файл .xlsx або ZIP-архів із фото .zip.")
+        return
+    if document.file_size and document.file_size > 10 * 1024 * 1024:
+        await message.answer("Файл завеликий. Максимальний розмір для імпорту — 10 МБ.")
+        return
+
+    content = BytesIO()
+    await message.bot.download(document, destination=content)
+    try:
+        async with session_factory() as session:
+            result = await import_book_catalog_excel(session, content.getvalue())
+    except LibraryError as error:
+        await message.answer(f"❌ {escape(str(error))}")
+        return
+
+    await message.answer(
+        f"✅ Каталог оновлено. Додано книг: {result['added']}; оновлено: {result['updated']}."
+    )
+    await log_admin_action(
+        message.from_user.id,
+        "book_catalog_import",
+        "book_catalog",
+        details=f"added={result['added']}, updated={result['updated']}",
+    )
 
 
 @router.message(F.text == "💾 Резервна копія")

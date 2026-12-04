@@ -9,6 +9,7 @@ from apscheduler.schedulers.asyncio import AsyncIOScheduler
 from bot.config import Settings
 from bot.database.database import init_database
 from bot.handlers.admin import router as admin_router
+from bot.handlers.book_import import router as book_import_router
 from bot.handlers.books import router as books_router
 from bot.handlers.requests import router as requests_router
 from bot.handlers.student import router as student_router
@@ -35,6 +36,7 @@ async def main() -> None:
     )
     dispatcher = Dispatcher()
     dispatcher.include_routers(
+        book_import_router,
         admin_router,
         requests_router,
         books_router,

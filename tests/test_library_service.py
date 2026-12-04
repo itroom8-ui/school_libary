@@ -4,6 +4,7 @@ from datetime import date, timedelta
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
+from zipfile import ZipFile
 
 from unittest.mock import patch
 
@@ -20,12 +21,14 @@ from bot.database.models import (
     AdminAuditLog,
     Base,
     Book,
+    BookPhoto,
     BookRequest,
     BookReservation,
     BookReview,
     BookSuggestion,
     BookWaitlist,
     Borrowing,
+    BotSetting,
     ReadingCollection,
     RenewalRequest,
     User,
@@ -40,11 +43,13 @@ from bot.services.library import (
     approve_request,
     book_review_summary,
     build_excel_report,
+    build_book_catalog_excel,
     claim_waitlist_notifications,
     create_renewal_request,
     create_reading_collection,
     create_book_reservation,
     create_book_suggestion,
+    create_book_from_group,
     create_request,
     decide_renewal_request,
     decide_book_reservation,
@@ -52,6 +57,10 @@ from bot.services.library import (
     join_waitlist,
     list_books,
     library_statistics,
+    import_book_catalog_excel,
+    import_book_photos_zip,
+    get_book_import_group,
+    set_book_import_group,
     delete_student_profile,
     release_expired_waitlist_notifications,
     return_borrowing,
@@ -63,6 +72,28 @@ from bot.services.library import (
 
 
 class LibraryServiceTests(unittest.IsolatedAsyncioTestCase):
+    async def test_group_import_saves_title_and_all_photos(self) -> None:
+        async with self.sessions() as session:
+            await set_book_import_group(session, -1001234567890)
+            book_id = await create_book_from_group(
+                session,
+                title="  Альбомна книга  ",
+                photos=[b"cover", b"inside"],
+            )
+            group_id = await get_book_import_group(session)
+
+        async with self.sessions() as session:
+            book = await session.get(Book, book_id)
+            photos = list((await session.scalars(
+                select(BookPhoto).where(BookPhoto.book_id == book_id).order_by(BookPhoto.position)
+            )).all())
+            self.assertEqual(book.title, "Альбомна книга")
+            self.assertEqual(book.author, "Невідомий автор")
+            self.assertEqual(book.total_copies, 1)
+            self.assertEqual(book.photo_data, b"cover")
+            self.assertEqual([photo.photo_data for photo in photos], [b"cover", b"inside"])
+            self.assertEqual(group_id, -1001234567890)
+
     async def test_callback_answer_ignores_stale_query_errors(self) -> None:
         async def stale_answer(*args, **kwargs):
             raise TelegramBadRequest(
@@ -275,6 +306,8 @@ class LibraryServiceTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_teacher_class_overview_contains_only_book_aggregates(self) -> None:
         async with self.sessions() as session:
+            book = await session.get(Book, self.book_id)
+            book.available_copies = 0
             session.add(Borrowing(
                 user_id=1,
                 book_id=self.book_id,
@@ -391,7 +424,34 @@ class LibraryServiceTests(unittest.IsolatedAsyncioTestCase):
                 }
             )
         self.assertIn("category", column_names)
+        self.assertIn("photo_data", column_names)
+        self.assertIn("photo_extension", column_names)
         await legacy_engine.dispose()
+
+    async def test_book_photos_can_be_imported_from_zip_by_id_or_title(self) -> None:
+        png_data = b"\x89PNG\r\n\x1a\ncover-image"
+        archive_data = BytesIO()
+        with ZipFile(archive_data, "w") as archive:
+            archive.writestr(f"{self.book_id}/cover.png", png_data)
+            archive.writestr("Unmatched Book/photo.jpg", b"\xff\xd8\xffignored")
+
+        async with self.sessions() as session:
+            result = await import_book_photos_zip(session, archive_data.getvalue())
+            book = await session.get(Book, self.book_id)
+        self.assertEqual(result, {"updated": 1, "skipped": 1})
+        self.assertEqual(book.photo_data, png_data)
+        self.assertEqual(book.photo_extension, ".png")
+
+    async def test_book_photo_zip_rejects_invalid_images_without_changes(self) -> None:
+        archive_data = BytesIO()
+        with ZipFile(archive_data, "w") as archive:
+            archive.writestr(f"{self.book_id}/cover.png", b"not an image")
+
+        async with self.sessions() as session:
+            with self.assertRaisesRegex(LibraryError, "не схожий на фото"):
+                await import_book_photos_zip(session, archive_data.getvalue())
+            book = await session.get(Book, self.book_id)
+        self.assertIsNone(book.photo_data)
 
     async def test_catalog_filters_category_and_availability(self) -> None:
         async with self.sessions() as session:
@@ -522,6 +582,71 @@ class LibraryServiceTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(workbook["Книги"]["B2"].value, "'=2+2")
         self.assertEqual(workbook["Прострочення"].max_row, 2)
         workbook.close()
+
+    async def test_book_catalog_import_updates_and_adds_books_safely(self) -> None:
+        async with self.sessions() as session:
+            session.add(Borrowing(
+                user_id=1,
+                book_id=self.book_id,
+                due_date=date(2026, 10, 1),
+            ))
+            await session.commit()
+            content = await build_book_catalog_excel(session)
+
+        workbook = load_workbook(BytesIO(content))
+        sheet = workbook["Книги"]
+        sheet["C2"] = "Оновлений автор"
+        sheet["F2"] = 2
+        sheet.append((None, "Нова книга", "Новий автор", "Інше", "Опис", 3))
+        output = BytesIO()
+        workbook.save(output)
+        workbook.close()
+
+        async with self.sessions() as session:
+            result = await import_book_catalog_excel(session, output.getvalue())
+            books = list((await session.scalars(select(Book).order_by(Book.id))).all())
+        self.assertEqual(result, {"added": 1, "updated": 1})
+        self.assertEqual(books[0].author, "Оновлений автор")
+        self.assertEqual((books[0].total_copies, books[0].available_copies), (2, 1))
+        self.assertEqual((books[1].total_copies, books[1].available_copies), (3, 3))
+
+    async def test_book_catalog_import_cannot_reduce_stock_below_active_loans(self) -> None:
+        async with self.sessions() as session:
+            book = await session.get(Book, self.book_id)
+            book.available_copies = 0
+            session.add(Borrowing(
+                user_id=1,
+                book_id=self.book_id,
+                due_date=date(2026, 10, 1),
+            ))
+            await session.commit()
+            content = await build_book_catalog_excel(session)
+        workbook = load_workbook(BytesIO(content))
+        workbook["Книги"]["F2"] = 0
+        output = BytesIO()
+        workbook.save(output)
+        workbook.close()
+
+        async with self.sessions() as session:
+            with self.assertRaisesRegex(LibraryError, "зараз видано 1"):
+                await import_book_catalog_excel(session, output.getvalue())
+            book = await session.get(Book, self.book_id)
+        self.assertEqual((book.total_copies, book.available_copies), (1, 0))
+
+    async def test_book_catalog_import_rejects_invalid_rows_without_changes(self) -> None:
+        async with self.sessions() as session:
+            content = await build_book_catalog_excel(session)
+        workbook = load_workbook(BytesIO(content))
+        workbook["Книги"]["D2"] = "Невідома категорія"
+        output = BytesIO()
+        workbook.save(output)
+        workbook.close()
+
+        async with self.sessions() as session:
+            with self.assertRaisesRegex(LibraryError, "Рядок 2"):
+                await import_book_catalog_excel(session, output.getvalue())
+            book = await session.get(Book, self.book_id)
+        self.assertEqual(book.category, "Інше")
 
     async def test_sqlite_backup_is_consistent(self) -> None:
         with TemporaryDirectory() as directory:

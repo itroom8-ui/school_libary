@@ -40,6 +40,8 @@ def admin_menu() -> ReplyKeyboardMarkup:
         [KeyboardButton(text="📮 Пропозиції книг"), KeyboardButton(text="🗓 Запити бронювання")],
         [KeyboardButton(text="🔁 Продовження"), KeyboardButton(text="📊 Статистика")],
         [KeyboardButton(text="📥 Excel-звіт"), KeyboardButton(text="💾 Резервна копія")],
+        [KeyboardButton(text="📤 Excel-каталог"), KeyboardButton(text="📥 Імпорт книг")],
+        [KeyboardButton(text="📸 Імпорт фото")],
         [KeyboardButton(text="📜 Журнал дій")],
         [KeyboardButton(text="⬅️ Головне меню")],
     ], resize_keyboard=True)
