@@ -74,7 +74,7 @@ async def notify_return_issue(bot: Bot, admin_ids: set[int], text: str) -> int:
     return delivered
 
 
-def process_waitlists(bot: Bot) -> None:
+async def process_waitlists(bot: Bot) -> None:
     async with session_factory() as session:
         book_ids = await release_expired_waitlist_notifications(session)
     for book_id in book_ids:
