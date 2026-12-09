@@ -57,9 +57,8 @@ async def main() -> None:
     )
     scheduler.add_job(
         process_waitlists,
-        trigger="cron",
-        hour=9,
-        minute=5,
+        trigger="interval",
+        hours=1,
         args=[bot],
         id="book_waitlist_notifications",
         replace_existing=True,

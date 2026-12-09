@@ -490,7 +490,7 @@ async def show_requests(message: Message) -> None:
 
 
 @router.callback_query(RequestAdminCallback.filter())
-async def process_request(query: CallbackQuery, callback_data: RequestAdminCallback) -> None:
+async def process_request(query: CallbackQuery, callback_data: RequestAdminCallback, settings: Settings) -> None:
     try:
         async with session_factory() as session:
             if callback_data.action == "approve":
@@ -951,4 +951,3 @@ async def add_book_invalid(message: Message) -> None:
 @router.callback_query(F.data.startswith(("admin:", "adminrequest:", "borrowing:", "adminrenewal:", "booksuggestion:", "bookreservation:")))
 async def deny_admin_callback(query: CallbackQuery) -> None:
     await query.answer("Адміністративні дії доступні лише адміністратору.", show_alert=True)
-    

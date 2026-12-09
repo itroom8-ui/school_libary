@@ -21,10 +21,11 @@ router = Router()
 @router.message(CommandStart())
 async def start(message: Message, settings: Settings, state: FSMContext) -> None:
     await state.clear()
+    is_staff = message.from_user.id in settings.admin_ids or message.from_user.id in settings.teacher_ids
     async with session_factory() as session:
         user = await get_or_create_user(session, message.from_user)
         profile_complete = all((user.full_name, user.age, user.class_name))
-    if not profile_complete:
+    if not profile_complete and not is_staff:
         await state.set_state(ProfileForm.full_name)
         await message.answer(
             "Створімо ваш профіль учня. Введіть ім'я та прізвище:",
@@ -44,7 +45,7 @@ async def start(message: Message, settings: Settings, state: FSMContext) -> None
 @router.message(ProfileForm.full_name)
 async def profile_name(message: Message, state: FSMContext) -> None:
     full_name = " ".join((message.text or "").split())
-    if not 3 <= len(full_name) <= 120 or not re.fullmatch(r"[\wА-ЯІЇЄҐа-яіїєґ'’ -]+", full_name):
+    if not 3 <= len(full_name) <= 120 or not re.fullmatch(r"[A-Za-zА-ЯІЇЄҐа-яіїєґ'’ -]+", full_name):
         await message.answer("Введіть ім'я та прізвище українськими або латинськими літерами.")
         return
     await state.update_data(full_name=full_name)
@@ -65,8 +66,9 @@ async def profile_age(message: Message, state: FSMContext) -> None:
 
 @router.message(ProfileForm.class_name)
 async def profile_class(message: Message, state: FSMContext, settings: Settings) -> None:
-    class_name = (message.text or "").strip().upper()
-    if not re.fullmatch(r"(?:[1-9]|1[0-2])(?:-[А-ЯІЇЄҐ])?", class_name):
+    raw_class = "".join((message.text or "").upper().split())
+    raw_class = re.sub(r"^(\d{1,2})([А-ЯІЇЄҐ])$", r"\1-\2", raw_class)
+    if not re.fullmatch(r"(?:[1-9]|1[0-2])(?:-[А-ЯІЇЄҐ])?", raw_class):
         await message.answer("Вкажіть клас у форматі 7-А, 9-Б або 11.")
         return
     data = await state.get_data()
@@ -74,7 +76,7 @@ async def profile_class(message: Message, state: FSMContext, settings: Settings)
         user = await get_or_create_user(session, message.from_user)
         user.full_name = data["full_name"]
         user.age = data["age"]
-        user.class_name = class_name
+        user.class_name = raw_class
         await session.commit()
     await state.clear()
     await message.answer(

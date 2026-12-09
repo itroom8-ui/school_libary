@@ -10,7 +10,7 @@ from unittest.mock import patch
 
 from aiogram.exceptions import TelegramBadRequest
 from openpyxl import load_workbook
-from sqlalchemy import inspect, select, text
+from sqlalchemy import event, inspect, select, text
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 from bot import safe_callback_answer
@@ -61,6 +61,7 @@ from bot.services.library import (
     import_book_photos_zip,
     get_book_import_group,
     set_book_import_group,
+    search_books,
     delete_student_profile,
     release_expired_waitlist_notifications,
     return_borrowing,
@@ -114,6 +115,11 @@ class LibraryServiceTests(unittest.IsolatedAsyncioTestCase):
 
     async def asyncSetUp(self) -> None:
         self.engine = create_async_engine("sqlite+aiosqlite:///:memory:")
+
+        @event.listens_for(self.engine.sync_engine, "connect")
+        def register_py_lower(connection, _) -> None:
+            connection.create_function("py_lower", 1, lambda value: value.casefold() if value is not None else None)
+
         async with self.engine.begin() as connection:
             await connection.run_sync(Base.metadata.create_all)
         self.sessions = async_sessionmaker(self.engine, expire_on_commit=False)
@@ -668,6 +674,28 @@ class LibraryServiceTests(unittest.IsolatedAsyncioTestCase):
             await backup_engine.dispose()
         self.assertEqual(value, "ok")
 
+    async def test_cyrillic_search_is_casefolded_and_escapes_wildcards(self) -> None:
+        async with self.sessions() as session:
+            session.add(Book(title="Кобзар", author="Тарас Шевченко", total_copies=2, available_copies=2))
+            await session.commit()
+        async with self.sessions() as session:
+            kobzar = await search_books(session, "кобзар")
+            shevchenko = await search_books(session, "шевченко")
+            wildcard = await search_books(session, "%")
+        self.assertTrue(any(book.title == "Кобзар" for book in kobzar))
+        self.assertTrue(any(book.title == "Кобзар" for book in shevchenko))
+        self.assertEqual(wildcard, [])
 
-if __name__ == "__main__":
-    unittest.main()
+    async def test_teacher_reservation_cannot_exceed_inventory(self) -> None:
+        async with self.sessions() as session:
+            with self.assertRaises(LibraryError):
+                await create_book_reservation(
+                    session,
+                    teacher_telegram_id=999,
+                    book_id=self.book_id,
+                    class_name="7-А",
+                    copies=100,
+                    start_date=date.today(),
+                    end_date=date.today() + timedelta(days=7),
+                    today=date.today(),
+                )

@@ -34,13 +34,13 @@ async def send_due_reminders(
         ]
         for borrowing, book, user in rows:
             if borrowing.due_date == today and not borrowing.reminder_due_sent:
-                text = f"📚 Нагадування\nКнигу «{book.title}» потрібно повернути сьогодні, {borrowing.due_date:%d.%m.%Y}."
+                text = f"📚 Нагадування\nКнигу «{escape(book.title)}» потрібно повернути сьогодні, {borrowing.due_date:%d.%m.%Y}."
                 flag = "reminder_due_sent"
-            elif borrowing.due_date == today.fromordinal(today.toordinal() + 3) and not borrowing.reminder_3d_sent:
-                text = f"📚 Нагадування\nКнигу «{book.title}» потрібно повернути до {borrowing.due_date:%d.%m.%Y}. Залишилося 3 дні."
+            elif today < borrowing.due_date <= today.fromordinal(today.toordinal() + 3) and not borrowing.reminder_3d_sent:
+                text = f"📚 Нагадування\nКнигу «{escape(book.title)}» потрібно повернути до {borrowing.due_date:%d.%m.%Y}."
                 flag = "reminder_3d_sent"
             elif borrowing.due_date < today and not borrowing.reminder_overdue_sent:
-                text = f"⚠️ Термін повернення книги «{book.title}» минув. Поверніть її якнайшвидше."
+                text = f"⚠️ Термін повернення книги «{escape(book.title)}» минув. Поверніть її якнайшвидше."
                 flag = "reminder_overdue_sent"
             else:
                 continue

@@ -78,7 +78,7 @@ async def begin_request(query: CallbackQuery, callback_data: RequestStartCallbac
     await state.set_state(RequestForm.days)
     await query.answer()
     await query.message.answer(
-        f"Заявка на книгу «{title}». Ваш профіль: {user.full_name}, {user.age} років, клас {user.class_name}.\n"
+        f"Заявка на книгу «{escape(title)}». Ваш профіль: {escape(user.full_name)}, {user.age} років, клас {escape(user.class_name)}.\n"
         f"На скільки днів ви хочете отримати книгу? Максимальний термін — {MAX_BORROW_DAYS} днів.",
         reply_markup=cancel_keyboard(),
     )
@@ -86,8 +86,8 @@ async def begin_request(query: CallbackQuery, callback_data: RequestStartCallbac
 
 @router.message(RequestForm.full_name, F.text)
 async def request_name(message: Message, state: FSMContext) -> None:
-    full_name = " ".join(message.text.split())
-    if not 3 <= len(full_name) <= 120 or not re.fullmatch(r"[\wА-ЯІЇЄҐа-яіїєґ'’ -]+", full_name):
+    full_name = " ".join((message.text or "").split())
+    if not 3 <= len(full_name) <= 120 or not re.fullmatch(r"[A-Za-zА-ЯІЇЄҐа-яіїєґ'’ -]+", full_name):
         await message.answer("Введіть ім'я та прізвище українськими або латинськими літерами.")
         return
     await state.update_data(full_name=full_name)
@@ -107,7 +107,8 @@ async def request_age(message: Message, state: FSMContext) -> None:
 
 @router.message(RequestForm.class_name, F.text)
 async def request_class(message: Message, state: FSMContext) -> None:
-    class_name = message.text.strip().upper()
+    class_name = "".join((message.text or "").upper().split())
+    class_name = re.sub(r"^(\d{1,2})([А-ЯІЇЄҐ])$", r"\1-\2", class_name)
     if not re.fullmatch(r"(?:[1-9]|1[0-2])(?:-[А-ЯІЇЄҐ])?", class_name):
         await message.answer("Вкажіть клас у форматі 7-А, 9-Б або 11.")
         return

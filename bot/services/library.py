@@ -92,10 +92,19 @@ async def search_books(
     category: str | None = None,
     available_only: bool = False,
 ):
-    pattern = f"%{query.strip()}%"
+    escaped = query.strip().casefold().replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+    pattern = f"%{escaped}%"
+
+    def folded(column):
+        return func.py_lower(column)
+
     filters = [
         Book.is_active.is_(True),
-        (Book.title.ilike(pattern) | Book.author.ilike(pattern) | Book.category.ilike(pattern)),
+        (
+            folded(Book.title).like(pattern, escape="\\")
+            | folded(Book.author).like(pattern, escape="\\")
+            | folded(Book.category).like(pattern, escape="\\")
+        ),
     ]
     if category:
         filters.append(Book.category == category)
@@ -373,7 +382,14 @@ async def create_renewal_request(
     return result
 
 
-async def decide_renewal_request(session: AsyncSession, request_id: int, *, approve: bool) -> dict:
+async def decide_renewal_request(
+    session: AsyncSession,
+    request_id: int,
+    *,
+    approve: bool,
+    today: date | None = None,
+    max_renewals: int = 2,
+) -> dict:
     async with session.begin():
         request = await session.get(RenewalRequest, request_id)
         if request is None:
@@ -381,8 +397,22 @@ async def decide_renewal_request(session: AsyncSession, request_id: int, *, appr
         if request.status != "pending":
             raise AlreadyProcessedError("Цю заявку на продовження вже оброблено.")
         borrowing = await session.get(Borrowing, request.borrowing_id)
-        if borrowing is None or borrowing.status != "active":
-            raise NotFoundError("Активну видачу не знайдено.")
+        if borrowing is None:
+            raise NotFoundError("Видачу не знайдено.")
+        if borrowing.status != "active":
+            if approve:
+                raise NotFoundError("Видачу вже повернули; продовження неможливе.")
+            request.status = "rejected"
+            request.processed_at = utc_now()
+            user = await session.get(User, borrowing.user_id)
+            book = await session.get(Book, borrowing.book_id)
+            return {
+                "telegram_id": user.telegram_id if user else 0,
+                "full_name": user.full_name or "Учень" if user else "Учень",
+                "book_title": book.title if book else "Книга",
+                "due_date": borrowing.due_date,
+                "requested_days": request.requested_days,
+            }
         user = await session.get(User, borrowing.user_id)
         book = await session.get(Book, borrowing.book_id)
         if user is None or book is None:
@@ -390,9 +420,30 @@ async def decide_renewal_request(session: AsyncSession, request_id: int, *, appr
         request.status = "approved" if approve else "rejected"
         request.processed_at = utc_now()
         if approve:
-            borrowing.due_date = date.fromordinal(
+            renewals = await session.scalar(
+                select(func.count(RenewalRequest.id)).where(
+                    RenewalRequest.borrowing_id == borrowing.id,
+                    RenewalRequest.status == "approved",
+                )
+            ) or 0
+            if renewals >= max_renewals:
+                raise LibraryError(f"Цю книгу можна продовжити не більше ніж на {max_renewals} разів.")
+            proposed_due = date.fromordinal(
                 borrowing.due_date.toordinal() + request.requested_days
             )
+            if today is None:
+                today = date.today()
+            conflict = await session.scalar(
+                select(func.count(BookReservation.id)).where(
+                    BookReservation.book_id == borrowing.book_id,
+                    BookReservation.status == "approved",
+                    BookReservation.start_date <= proposed_due,
+                    BookReservation.end_date >= today,
+                )
+            ) or 0
+            if conflict:
+                raise LibraryError("Продовження неможливе: книга підтверджено зарезервована на цей період.")
+            borrowing.due_date = proposed_due
             borrowing.reminder_3d_sent = False
             borrowing.reminder_due_sent = False
             borrowing.reminder_overdue_sent = False
@@ -527,6 +578,8 @@ async def create_book_reservation(
         book = await session.scalar(select(Book).where(Book.id == book_id, Book.is_active.is_(True)))
         if book is None:
             raise NotFoundError("Книгу не знайдено або її архівовано.")
+        if copies > book.total_copies:
+            raise LibraryError(f"Кількість примірників не може перевищувати {book.total_copies}.")
         reservation = BookReservation(
             book_id=book_id,
             teacher_telegram_id=teacher_telegram_id,
@@ -560,23 +613,15 @@ async def decide_book_reservation(
         if approve:
             if reservation.start_date < today:
                 raise LibraryError("Період бронювання вже розпочався. Створіть новий запит.")
-            active_loans = (await session.scalars(
-                select(Borrowing).where(
-                    Borrowing.book_id == book.id,
-                    Borrowing.status == "active",
-                    Borrowing.due_date >= reservation.start_date,
-                    Borrowing.issued_at <= datetime.combine(reservation.end_date, datetime.max.time()),
-                )
-            )).all()
-            overlapping = (await session.scalars(
-                select(BookReservation).where(
-                    BookReservation.book_id == book.id,
-                    BookReservation.status == "approved",
-                    BookReservation.start_date <= reservation.end_date,
-                    BookReservation.end_date >= reservation.start_date,
-                )
-            )).all()
-            if len(active_loans) + sum(item.copies for item in overlapping) + reservation.copies > book.total_copies:
+            available = await check_book_availability_for_period(
+                session,
+                book.id,
+                reservation.start_date,
+                reservation.end_date,
+                reservation.copies,
+                today,
+            )
+            if not available:
                 raise NoCopiesError("На ці дати недостатньо вільних примірників.")
             reservation.status = "approved"
         else:
@@ -603,6 +648,8 @@ async def create_request(
     class_name: str,
     days: int,
     today: date,
+    max_active_loans: int = 5,
+    max_pending_requests: int = 3,
 ) -> int:
     if not 1 <= days <= MAX_BORROW_DAYS:
         raise LibraryError(f"Книгу можна взяти на 1–{MAX_BORROW_DAYS} днів.")
@@ -633,7 +680,24 @@ async def create_request(
             )
         )
         if duplicate or active_loan:
-            raise LibraryError("У вас уже є активна заявка або ця книга на руках.")
+            raise LibraryError("У вас вже є активна заявка або ця книга на руках.")
+
+        active_loans_count = await session.scalar(
+            select(func.count(Borrowing.id)).where(
+                Borrowing.user_id == user.id,
+                Borrowing.status == "active",
+            )
+        ) or 0
+        pending_requests_count = await session.scalar(
+            select(func.count(BookRequest.id)).where(
+                BookRequest.user_id == user.id,
+                BookRequest.status == "pending",
+            )
+        ) or 0
+        if active_loans_count >= max_active_loans:
+            raise LibraryError(f"У вас уже {max_active_loans} книг на руках. Спочатку поверніть їх.")
+        if pending_requests_count >= max_pending_requests:
+            raise LibraryError(f"У вас уже {max_pending_requests} очікувані заявки. Дочекайтеся рішення.")
 
         user.username = telegram_user.username
         user.full_name = full_name
@@ -660,7 +724,9 @@ async def create_request(
     return request_id
 
 
-async def approve_request(session: AsyncSession, request_id: int) -> dict:
+async def approve_request(session: AsyncSession, request_id: int, today: date | None = None) -> dict:
+    if today is None:
+        today = date.today()
     async with session.begin():
         request = await session.scalar(select(BookRequest).where(BookRequest.id == request_id))
         if request is None:
@@ -671,16 +737,19 @@ async def approve_request(session: AsyncSession, request_id: int) -> dict:
         book = await session.get(Book, request.book_id)
         if user is None or book is None:
             raise NotFoundError("Учня або книгу не знайдено.")
+        if not book.is_active:
+            raise NoCopiesError("Книгу архівовано; видача неможлива.")
 
-        reserved_copies = await session.scalar(
-            select(func.coalesce(func.sum(BookReservation.copies), 0)).where(
-                BookReservation.book_id == book.id,
-                BookReservation.status == "approved",
-                BookReservation.start_date <= request.requested_return_date,
-                BookReservation.end_date >= date.today(),
-            )
-        ) or 0
-        if book.available_copies <= reserved_copies:
+        due_date = today + timedelta(days=request.requested_days)
+        available = await check_book_availability_for_period(
+            session,
+            book.id,
+            today,
+            due_date,
+            1,
+            today,
+        )
+        if not available:
             raise NoCopiesError("Вільні примірники зарезервовано для шкільного заходу на цей період.")
 
         changed_request = await session.execute(
@@ -701,13 +770,13 @@ async def approve_request(session: AsyncSession, request_id: int) -> dict:
         session.add(Borrowing(
             user_id=request.user_id,
             book_id=request.book_id,
-            due_date=request.requested_return_date,
+            due_date=due_date,
         ))
         result = {
             "telegram_id": user.telegram_id,
             "full_name": user.full_name or "Учень",
             "book_title": book.title,
-            "due_date": request.requested_return_date,
+            "due_date": due_date,
         }
     return result
 
@@ -760,6 +829,14 @@ async def return_borrowing(session: AsyncSession, borrowing_id: int) -> dict:
         )
         if changed.rowcount != 1:
             raise LibraryError("Облік примірників не узгоджений; повернення не записано.")
+        await session.execute(
+            update(RenewalRequest)
+            .where(
+                RenewalRequest.borrowing_id == borrowing_id,
+                RenewalRequest.status == "pending",
+            )
+            .values(status="cancelled", processed_at=utc_now())
+        )
         result = {
             "telegram_id": user.telegram_id,
             "full_name": user.full_name or "Учень",
@@ -1379,3 +1456,76 @@ async def import_book_photos_zip(session: AsyncSession, content: bytes) -> dict[
             ))
 
     return {"updated": len(matched), "skipped": skipped}
+
+
+async def check_book_availability_for_period(
+    session: AsyncSession,
+    book_id: int,
+    start_date: date,
+    end_date: date,
+    needed_copies: int,
+    today: date,
+) -> bool:
+    book = await session.get(Book, book_id)
+    if book is None or not book.is_active:
+        return False
+
+    occupancy: dict[date, int] = {}
+    active_loans = (await session.scalars(
+        select(Borrowing).where(Borrowing.book_id == book_id, Borrowing.status == "active")
+    )).all()
+    for loan in active_loans:
+        loan_start = loan.issued_at.date() if hasattr(loan.issued_at, "date") else today
+        loan_end = max(today, loan.due_date)
+        if loan_end < start_date:
+            continue
+        current = max(start_date, loan_start)
+        while current <= min(end_date, loan_end):
+            occupancy[current] = occupancy.get(current, 0) + 1
+            current = date.fromordinal(current.toordinal() + 1)
+
+    reservations = (await session.scalars(
+        select(BookReservation).where(
+            BookReservation.book_id == book_id,
+            BookReservation.status == "approved",
+            BookReservation.start_date <= end_date,
+            BookReservation.end_date >= start_date,
+        )
+    )).all()
+    for reservation in reservations:
+        current = max(start_date, reservation.start_date)
+        while current <= min(end_date, reservation.end_date):
+            occupancy[current] = occupancy.get(current, 0) + reservation.copies
+            current = date.fromordinal(current.toordinal() + 1)
+
+    current = start_date
+    while current <= end_date:
+        if occupancy.get(current, 0) + needed_copies > book.total_copies:
+            return False
+        current = date.fromordinal(current.toordinal() + 1)
+    return True
+
+
+async def cancel_student_request(session: AsyncSession, telegram_id: int, request_id: int) -> dict:
+    async with session.begin():
+        request = await session.scalar(
+            select(BookRequest)
+            .join(User, User.id == BookRequest.user_id)
+            .where(
+                BookRequest.id == request_id,
+                User.telegram_id == telegram_id,
+            )
+        )
+        if request is None:
+            raise NotFoundError("Заявку не знайдено.")
+        if request.status != "pending":
+            raise AlreadyProcessedError("Цю заявку вже розглянуто.")
+        changed = await session.execute(
+            update(BookRequest)
+            .where(BookRequest.id == request_id, BookRequest.status == "pending")
+            .values(status="cancelled", processed_at=utc_now())
+        )
+        if changed.rowcount != 1:
+            raise AlreadyProcessedError("Цю заявку вже розглянуто.")
+        book = await session.get(Book, request.book_id)
+        return {"book_title": book.title if book else "Книга"}

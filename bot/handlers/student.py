@@ -349,7 +349,7 @@ async def save_review(message: Message, state: FSMContext, settings: Settings) -
     except (LibraryError, NotFoundError) as error:
         await state.clear()
         await message.answer(
-            str(error),
+            escape(str(error)),
             reply_markup=main_menu(
                 message.from_user.id in settings.admin_ids,
                 message.from_user.id in settings.teacher_ids,

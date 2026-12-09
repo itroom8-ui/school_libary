@@ -26,7 +26,11 @@ from bot.services.library import (
     create_book_suggestion,
     teacher_class_overview,
 )
-from bot.states.forms import BookReservationForm, BookSuggestionForm
+from bot.states.forms import (
+    BookReservationForm,
+    BookSuggestionForm,
+    ClassOverviewForm,
+)
 
 router = Router()
 
@@ -108,32 +112,20 @@ async def begin_class_overview(message: Message, settings: Settings, state: FSMC
         await message.answer("Цей розділ доступний лише вчителям.")
         return
     await state.clear()
-    await state.set_state(BookReservationForm.class_name)
-    await state.update_data(mode="overview")
+    await state.set_state(ClassOverviewForm.class_name)
     await message.answer("Введіть клас для огляду, наприклад 7-А:", reply_markup=cancel_keyboard())
 
 
-@router.message(BookReservationForm.class_name, F.text, lambda message: True)
+@router.message(ClassOverviewForm.class_name, F.text)
 async def receive_class_overview(message: Message, settings: Settings, state: FSMContext) -> None:
-    data = await state.get_data()
-    if data.get("mode") != "overview":
-        return
     if not is_teacher(message.from_user.id, settings):
         await state.clear()
         await message.answer("Цей розділ доступний лише вчителям.")
         return
-    class_name = message.text.strip().upper()
+    class_name = "".join((message.text or "").upper().split())
+    class_name = re.sub(r"^(\d{1,2})([А-ЯІЇЄҐ])$", r"\1-\2", class_name)
     if not re.fullmatch(r"(?:[1-9]|1[0-2])(?:-[А-ЯІЇЄҐ])?", class_name):
         await message.answer("Вкажіть клас у форматі 7-А, 9-Б або 11.")
-        return
-    if data.get("mode") != "overview":
-        if not is_teacher(message.from_user.id, settings):
-            await state.clear()
-            await message.answer("Цей розділ доступний лише вчителям.")
-            return
-        await state.update_data(class_name=class_name)
-        await state.set_state(BookReservationForm.copies)
-        await message.answer("Скільки примірників потрібно? (1–100)")
         return
     async with session_factory() as session:
         overview = await teacher_class_overview(session, class_name)
@@ -150,10 +142,15 @@ async def receive_class_overview(message: Message, settings: Settings, state: FS
         lines.append("\nУ класу немає активних видач.")
     lines.append(f"\nАктивних видач усього: {overview['active_loans']}")
     await state.clear()
-    await message.answer("\n".join(lines), reply_markup=main_menu(
-        message.from_user.id in settings.admin_ids,
-        is_teacher(message.from_user.id, settings),
-    ))
+    chunks = chunk_html_lines(lines)
+    for index, chunk in enumerate(chunks):
+        await message.answer(
+            chunk,
+            reply_markup=main_menu(
+                message.from_user.id in settings.admin_ids,
+                is_teacher(message.from_user.id, settings),
+            ) if index == len(chunks) - 1 else None,
+        )
 
 
 @router.message(F.text == "🗓 Бронювання книг")
@@ -196,12 +193,43 @@ async def select_reservation_book(
         await query.message.answer("Для якого класу бронюємо? Наприклад, 7-А:", reply_markup=cancel_keyboard())
 
 
+@router.message(BookReservationForm.class_name, F.text)
+async def reservation_class_name(message: Message, settings: Settings, state: FSMContext) -> None:
+    if not is_teacher(message.from_user.id, settings):
+        await state.clear()
+        await message.answer("Цей розділ доступний лише вчителям.")
+        return
+    class_name = "".join((message.text or "").upper().split())
+    class_name = re.sub(r"^(\d{1,2})([А-ЯІЇЄҐ])$", r"\1-\2", class_name)
+    if not re.fullmatch(r"(?:[1-9]|1[0-2])(?:-[А-ЯІЇЄҐ])?", class_name):
+        await message.answer("Вкажіть клас у форматі 7-А, 9-Б або 11.")
+        return
+    await state.update_data(class_name=class_name)
+    await state.set_state(BookReservationForm.copies)
+    await message.answer("Скільки примірників потрібно? (1–100)")
+
+
 @router.message(BookReservationForm.copies, F.text)
-async def reservation_copies(message: Message, state: FSMContext) -> None:
-    if not message.text.isdecimal() or not 1 <= int(message.text) <= 100:
+async def reservation_copies(message: Message, settings: Settings, state: FSMContext) -> None:
+    if not is_teacher(message.from_user.id, settings):
+        await state.clear()
+        await message.answer("Цей розділ доступний лише вчителям.")
+        return
+    if not message.text.isdecimal():
         await message.answer("Введіть ціле число від 1 до 100.")
         return
-    await state.update_data(copies=int(message.text))
+    copies = int(message.text)
+    data = await state.get_data()
+    async with session_factory() as session:
+        book = await session.get(Book, data.get("book_id"))
+    if book is None or not book.is_active:
+        await state.clear()
+        await message.answer("Книгу не знайдено або її архівовано.")
+        return
+    if not 1 <= copies <= book.total_copies:
+        await message.answer(f"Для цієї книги доступно максимум {book.total_copies} примірників.")
+        return
+    await state.update_data(copies=copies)
     await state.set_state(BookReservationForm.start_date)
     await message.answer("Дата початку (ДД.ММ.РРРР):")
 

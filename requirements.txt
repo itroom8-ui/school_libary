@@ -4,3 +4,4 @@ aiosqlite>=0.20,<1.0
 pydantic-settings>=2.4,<3.0
 APScheduler>=3.10,<4.0
 openpyxl>=3.1,<4.0
+tzdata>=2024.1

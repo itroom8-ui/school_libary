@@ -48,6 +48,10 @@ class BookSuggestionForm(StatesGroup):
     reason = State()
 
 
+class ClassOverviewForm(StatesGroup):
+    class_name = State()
+
+
 class BookReservationForm(StatesGroup):
     class_name = State()
     copies = State()

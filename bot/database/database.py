@@ -18,10 +18,17 @@ engine = create_async_engine(
 
 if settings.database_url.startswith("sqlite"):
     @event.listens_for(engine.sync_engine, "connect")
-    def enable_sqlite_foreign_keys(connection, _) -> None:
+    def enable_sqlite_settings(connection, _) -> None:
         cursor = connection.cursor()
         cursor.execute("PRAGMA foreign_keys=ON")
         cursor.execute("PRAGMA journal_mode=WAL")
+        cursor.execute("PRAGMA busy_timeout=30000")
+        cursor.execute("PRAGMA synchronous=NORMAL")
+        connection.create_function(
+            "py_lower",
+            1,
+            lambda value: value.casefold() if value is not None else None,
+        )
         cursor.close()
 
 
